@@ -90,6 +90,8 @@ export interface TableOptions {
   plugins?: Plugin[];
   components?: ComponentOptions;
   formatters?: Formatters;
+  /** Allow cell text to wrap instead of nowrap + ellipsis. */
+  wrapCells?: boolean;
 }
 
 export class Table {
@@ -193,6 +195,7 @@ export class Table {
   /** True after the user resized a column; widths stay locked. */
   userResized = false;
   private adoptedTbody: HTMLTableSectionElement | null = null;
+  private initialWidths: number[] | null = null;
   private pendingPreserve = false;
 
   /**
@@ -243,7 +246,8 @@ export class Table {
       const th = ths[i] as HTMLTableCellElement;
       const fixed = this.getFixedColumnWidth(visibleColumns[i]);
       // Guard against 0px measurements (hidden modal / not yet laid out).
-      const measured = th.getBoundingClientRect().width;
+      const measured = this.initialWidths?.[i] ??
+        th.getBoundingClientRect().width;
       const w = fixed ?? (measured > 0 ? measured : 80);
       widths.push(w);
     }
@@ -261,7 +265,8 @@ export class Table {
     // After a user resize the chosen widths must stay locked even when the
     // table fits the parent, otherwise width:100% redistributes them.
     const needsOverflow = laidOut && parentWidth > 0 &&
-      (totalWidth > parentWidth || this.userResized);
+      (totalWidth > parentWidth || this.userResized ||
+        this.initialWidths !== null);
 
     this.container.style.tableLayout = "fixed";
     this.container.style.width = needsOverflow ? `${totalWidth}px` : "100%";
@@ -308,6 +313,8 @@ export class Table {
     // column widths under fixed layout, and touching every cell is O(rows)
     // and blocks Resizable (its drag writes lose to !important).
 
+    if (this.initialWidths !== null) this.userResized = true;
+    this.initialWidths = null;
     // If we preserved while hidden (modal not yet shown), watch for layout and
     // re-apply once the table is actually visible.
     if (!laidOut) {
@@ -516,14 +523,16 @@ export class Table {
       if (fixedWidth === null) {
         cell.style.minWidth = "0";
       }
-      if (tagName === "td") {
-        cell.style.whiteSpace = "nowrap";
-        cell.style.overflow = "hidden";
-        cell.style.textOverflow = "ellipsis";
-      } else if (tagName === "th") {
-        cell.style.whiteSpace = "nowrap";
-        cell.style.overflow = "hidden";
-        // cell.style.textOverflow = "ellipsis";
+      if (!this.options.wrapCells) {
+        if (tagName === "td") {
+          cell.style.whiteSpace = "nowrap";
+          cell.style.overflow = "hidden";
+          cell.style.textOverflow = "ellipsis";
+        } else if (tagName === "th") {
+          cell.style.whiteSpace = "nowrap";
+          cell.style.overflow = "hidden";
+          // cell.style.textOverflow = "ellipsis";
+        }
       }
       if (isHeaderRow && this.isColumnObjectSortable(column)) {
         cell.tabIndex = 0;
@@ -846,6 +855,14 @@ export class Table {
     this.container = container;
     // Server-rendered rows identical to the display data are adopted as-is
     // instead of being rebuilt (avoids an O(rows) DOM rebuild on takeover).
+    // Remember the pre-existing (e.g. server-rendered) column widths so the
+    // first preserve keeps the original layout instead of the rebuilt one.
+    const headerCells = container.querySelectorAll("thead tr:first-child th");
+    if (headerCells.length > 0) {
+      this.initialWidths = [...headerCells].map((th) =>
+        th.getBoundingClientRect().width
+      );
+    }
     const existing = container.querySelector("tbody");
     if (
       existing &&
