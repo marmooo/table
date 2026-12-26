@@ -188,6 +188,9 @@ export class Table {
   }
 
   private layoutObserver: ResizeObserver | null = null;
+  /** True while a Resizable drag is in progress. */
+  resizing = false;
+  private adoptedTbody: HTMLTableSectionElement | null = null;
   private pendingPreserve = false;
 
   /**
@@ -297,9 +300,9 @@ export class Table {
     applyRow(
       this.container.querySelectorAll<HTMLTableRowElement>("thead tr"),
     );
-    applyRow(
-      this.container.querySelectorAll<HTMLTableRowElement>("tbody tr"),
-    );
+    // tbody cells are not locked individually: the <colgroup> above pins
+    // column widths under fixed layout, and touching every cell is O(rows)
+    // and blocks Resizable (its drag writes lose to !important).
 
     // If we preserved while hidden (modal not yet shown), watch for layout and
     // re-apply once the table is actually visible.
@@ -836,15 +839,27 @@ export class Table {
 
   render(container: HTMLElement): HTMLElement {
     this.container = container;
+    // Server-rendered rows identical to the display data are adopted as-is
+    // instead of being rebuilt (avoids an O(rows) DOM rebuild on takeover).
+    const existing = container.querySelector("tbody");
+    if (
+      existing &&
+      existing.rows.length === this.getDisplayData().length &&
+      !this.pagination
+    ) {
+      this.adoptedTbody = existing;
+    }
     this.addPlugins();
     this.addComponents();
     return this.update();
   }
 
   update(): HTMLElement {
+    const adopted = this.adoptedTbody;
+    this.adoptedTbody = null;
     this.container.replaceChildren();
     this.container.appendChild(this.renderThead());
-    this.container.appendChild(this.renderTbody());
+    this.container.appendChild(adopted ?? this.renderTbody());
     if (this.columnSelector) this.renderColumnSelector();
     if (this.pagination) this.pagination.render();
     // Lock column widths under fixed layout whenever Resizable is active OR any
@@ -987,10 +1002,16 @@ export class Editable extends Cell implements Plugin {
 interface ResizingCells {
   left: HTMLElement | undefined;
   right: HTMLElement | undefined;
+  startX: number;
+  leftWidth: number;
+  rightWidth: number;
+  pendingX: number | null;
+  frame: number;
 }
 
 export class Resizable extends Cell implements Plugin {
   private resizingCells: ResizingCells | null = null;
+  private guide: HTMLDivElement | null = null;
 
   private readonly table: Table;
   private readonly onPointerMove: (e: PointerEvent) => void;
@@ -1019,6 +1040,8 @@ export class Resizable extends Cell implements Plugin {
       this.onPointerDown as EventListener,
     );
     this.table.container.addEventListener("pointerup", this.onPointerUp);
+    globalThis.addEventListener("pointerup", this.onPointerUp);
+    globalThis.addEventListener("pointercancel", this.onPointerUp);
     globalThis.addEventListener("resize", this.onResize);
   }
 
@@ -1034,6 +1057,8 @@ export class Resizable extends Cell implements Plugin {
       this.onPointerDown as EventListener,
     );
     this.table.container.removeEventListener("pointerup", this.onPointerUp);
+    globalThis.removeEventListener("pointerup", this.onPointerUp);
+    globalThis.removeEventListener("pointercancel", this.onPointerUp);
     globalThis.removeEventListener("resize", this.onResize);
   }
 
@@ -1045,7 +1070,7 @@ export class Resizable extends Cell implements Plugin {
     this.table.container.querySelector("colgroup")?.remove();
 
     const cells = this.table.container.querySelectorAll<HTMLTableCellElement>(
-      "th, td",
+      "thead th",
     );
     for (let i = 0; i < cells.length; i++) {
       const cell = cells[i];
@@ -1054,6 +1079,24 @@ export class Resizable extends Cell implements Plugin {
       cell.style.removeProperty("width");
       cell.style.removeProperty("min-width");
       cell.style.removeProperty("max-width");
+    }
+  }
+
+  // preserveColumnWidths pins overflowing columns via <colgroup> and thead
+  // cells with !important; drag writes must use the same priority and keep
+  // the <col> in sync, otherwise the column does not move.
+  private setColumnWidth(cell: HTMLElement, width: number): void {
+    cell.style.setProperty("width", `${width}px`, "important");
+    cell.style.setProperty("min-width", `${width}px`, "important");
+    cell.style.setProperty("max-width", `${width}px`, "important");
+    const col = this.table.container.querySelector("colgroup")
+      ?.children[(cell as HTMLTableCellElement).cellIndex] as
+        | HTMLElement
+        | undefined;
+    if (col) {
+      col.style.setProperty("width", `${width}px`, "important");
+      col.style.setProperty("min-width", `${width}px`, "important");
+      col.style.setProperty("max-width", `${width}px`, "important");
     }
   }
 
@@ -1089,21 +1132,57 @@ export class Resizable extends Cell implements Plugin {
         : column.getBoundingClientRect().width;
       total += w;
       column.style.boxSizing = "border-box";
-      column.style.width = `${w}px`;
-      column.style.minWidth = "0";
+      this.setColumnWidth(column, w);
       if (Number.isFinite(fixed) && fixed > 0) {
-        column.style.maxWidth = `${w}px`;
+        column.style.setProperty("max-width", `${w}px`, "important");
       }
     }
     this.table.container.style.tableLayout = "fixed";
     this.table.container.style.width = `${total}px`;
-    this.resizingCells = status === "left"
-      ? { left: columns[index - 1] as HTMLElement | undefined, right: cell }
-      : { left: cell, right: columns[index + 1] as HTMLElement | undefined };
+    const left = status === "left"
+      ? columns[index - 1] as HTMLElement | undefined
+      : cell;
+    const right = status === "left"
+      ? cell
+      : columns[index + 1] as HTMLElement | undefined;
+    this.table.resizing = true;
+    this.resizingCells = {
+      left,
+      right,
+      startX: event.clientX,
+      leftWidth: left?.offsetWidth ?? 0,
+      rightWidth: right?.offsetWidth ?? 0,
+      pendingX: null,
+      frame: 0,
+    };
   }
 
   private resizeEndCell(): void {
+    this.table.resizing = false;
+    this.guide?.remove();
+    this.guide = null;
+    const resizing = this.resizingCells;
+    if (resizing?.frame) cancelAnimationFrame(resizing.frame);
+    if (resizing?.left && resizing.right && resizing.pendingX !== null) {
+      const delta = resizing.pendingX - resizing.startX;
+      const leftWidth = resizing.leftWidth + delta;
+      const rightWidth = resizing.rightWidth - delta;
+      if (leftWidth > 30 && rightWidth > 30) {
+        this.setColumnWidth(resizing.left, leftWidth);
+        this.setColumnWidth(resizing.right, rightWidth);
+      }
+    }
     this.resizingCells = null;
+  }
+
+  private showGuide(clientX: number): void {
+    if (!this.guide) {
+      this.guide = document.createElement("div");
+      this.guide.style.cssText =
+        "position:fixed;top:0;bottom:0;width:2px;background:#0d6efd;z-index:9999;pointer-events:none";
+      document.body.appendChild(this.guide);
+    }
+    this.guide.style.left = `${clientX}px`;
   }
 
   private isFixedWidthCell(el: HTMLElement | undefined): boolean {
@@ -1116,15 +1195,31 @@ export class Resizable extends Cell implements Plugin {
 
   private hoverCellBorder(event: PointerEvent): void {
     if (this.resizingCells) {
-      const { left, right } = this.resizingCells;
+      const resizing = this.resizingCells;
+      const { left, right } = resizing;
       if (!left || !right) return;
       // Do not drag edges of columns that declared a fixed width.
       if (this.isFixedWidthCell(left) || this.isFixedWidthCell(right)) return;
-      const leftWidth = left.offsetWidth + event.movementX;
-      const rightWidth = right.offsetWidth - event.movementX;
-      if (leftWidth <= 30 || rightWidth <= 30) return;
-      left.style.width = `${leftWidth}px`;
-      right.style.width = `${rightWidth}px`;
+      // Coalesce pointer moves into one layout per frame, computed from the
+      // drag start so no offsetWidth reads (layout thrash) are needed.
+      resizing.pendingX = event.clientX;
+      if (!resizing.frame) {
+        resizing.frame = requestAnimationFrame(() => {
+          resizing.frame = 0;
+          if (resizing.pendingX === null) return;
+          const delta = resizing.pendingX - resizing.startX;
+          const leftWidth = resizing.leftWidth + delta;
+          const rightWidth = resizing.rightWidth - delta;
+          if (leftWidth <= 30 || rightWidth <= 30) return;
+          // Writing column widths relayouts every row, so during the drag
+          // only a guide line moves; widths apply once on release.
+          this.showGuide(resizing.pendingX);
+        });
+      }
+      return;
+    }
+    if (!(event.target as HTMLElement).closest("thead")) {
+      this.table.container.style.cursor = "inherit";
       return;
     }
     const cell = this.findCell(event, ["th"]);
