@@ -14,7 +14,7 @@ await build({
   },
   package: {
     name: "@marmooo/table",
-    version: "0.0.6",
+    version: "0.0.7",
     description: "A dependency-free HTML <table> library.",
     license: "MIT",
     repository: {
