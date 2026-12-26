@@ -74,6 +74,12 @@ var Table = class _Table {
     }
   }
   layoutObserver = null;
+  /** True while a Resizable drag is in progress. */
+  resizing = false;
+  /** True after the user resized a column; widths stay locked. */
+  userResized = false;
+  adoptedTbody = null;
+  initialWidths = null;
   pendingPreserve = false;
   /**
    * Re-run preserveColumnWidths once the table (or its parent) actually has a
@@ -112,7 +118,7 @@ var Table = class _Table {
     for (let i = 0; i < ths.length; i++) {
       const th = ths[i];
       const fixed = this.getFixedColumnWidth(visibleColumns[i]);
-      const measured = th.getBoundingClientRect().width;
+      const measured = this.initialWidths?.[i] ?? th.getBoundingClientRect().width;
       const w = fixed ?? (measured > 0 ? measured : 80);
       widths.push(w);
     }
@@ -120,7 +126,7 @@ var Table = class _Table {
     const parentWidth = this.container.parentElement?.getBoundingClientRect().width ?? 0;
     const selfWidth = this.container.getBoundingClientRect().width;
     const laidOut = parentWidth > 0 || selfWidth > 0;
-    const needsOverflow = laidOut && parentWidth > 0 && totalWidth > parentWidth;
+    const needsOverflow = laidOut && parentWidth > 0 && (totalWidth > parentWidth || this.userResized || this.initialWidths !== null);
     this.container.style.tableLayout = "fixed";
     this.container.style.width = needsOverflow ? `${totalWidth}px` : "100%";
     this.container.querySelector("colgroup")?.remove();
@@ -155,7 +161,8 @@ var Table = class _Table {
       }
     };
     applyRow(this.container.querySelectorAll("thead tr"));
-    applyRow(this.container.querySelectorAll("tbody tr"));
+    if (this.initialWidths !== null) this.userResized = true;
+    this.initialWidths = null;
     if (!laidOut) {
       this.ensureLayoutObserver();
     }
@@ -178,6 +185,7 @@ var Table = class _Table {
    *   the table in auto layout until the next resize drag or preserve.
    */
   resetColumnWidths(relock = true) {
+    this.userResized = false;
     const resizable = this.getResizablePlugin();
     resizable?.reset();
     if (!relock) return;
@@ -311,13 +319,15 @@ var Table = class _Table {
       if (fixedWidth === null) {
         cell.style.minWidth = "0";
       }
-      if (tagName === "td") {
-        cell.style.whiteSpace = "nowrap";
-        cell.style.overflow = "hidden";
-        cell.style.textOverflow = "ellipsis";
-      } else if (tagName === "th") {
-        cell.style.whiteSpace = "nowrap";
-        cell.style.overflow = "hidden";
+      if (!this.options.wrapCells) {
+        if (tagName === "td") {
+          cell.style.whiteSpace = "nowrap";
+          cell.style.overflow = "hidden";
+          cell.style.textOverflow = "ellipsis";
+        } else if (tagName === "th") {
+          cell.style.whiteSpace = "nowrap";
+          cell.style.overflow = "hidden";
+        }
       }
       if (isHeaderRow && this.isColumnObjectSortable(column)) {
         cell.tabIndex = 0;
@@ -595,14 +605,26 @@ var Table = class _Table {
   }
   render(container) {
     this.container = container;
+    const headerCells = container.querySelectorAll("thead tr:first-child th");
+    if (headerCells.length > 0) {
+      this.initialWidths = [
+        ...headerCells
+      ].map((th) => th.getBoundingClientRect().width);
+    }
+    const existing = container.querySelector("tbody");
+    if (existing && existing.rows.length === this.getDisplayData().length && !this.pagination) {
+      this.adoptedTbody = existing;
+    }
     this.addPlugins();
     this.addComponents();
     return this.update();
   }
   update() {
+    const adopted = this.adoptedTbody;
+    this.adoptedTbody = null;
     this.container.replaceChildren();
     this.container.appendChild(this.renderThead());
-    this.container.appendChild(this.renderTbody());
+    this.container.appendChild(adopted ?? this.renderTbody());
     if (this.columnSelector) this.renderColumnSelector();
     if (this.pagination) this.pagination.render();
     if (this.getResizablePlugin() || this.fixedColumnWidths.size > 0) {
@@ -698,6 +720,7 @@ var Editable = class extends Cell {
 };
 var Resizable = class extends Cell {
   resizingCells = null;
+  guide = null;
   table;
   onPointerMove;
   onPointerDown;
@@ -716,6 +739,8 @@ var Resizable = class extends Cell {
     this.table.container.addEventListener("pointermove", this.onPointerMove);
     this.table.container.addEventListener("pointerdown", this.onPointerDown);
     this.table.container.addEventListener("pointerup", this.onPointerUp);
+    globalThis.addEventListener("pointerup", this.onPointerUp);
+    globalThis.addEventListener("pointercancel", this.onPointerUp);
     globalThis.addEventListener("resize", this.onResize);
   }
   removeEventListeners() {
@@ -724,6 +749,8 @@ var Resizable = class extends Cell {
     this.table.container.removeEventListener("pointermove", this.onPointerMove);
     this.table.container.removeEventListener("pointerdown", this.onPointerDown);
     this.table.container.removeEventListener("pointerup", this.onPointerUp);
+    globalThis.removeEventListener("pointerup", this.onPointerUp);
+    globalThis.removeEventListener("pointercancel", this.onPointerUp);
     globalThis.removeEventListener("resize", this.onResize);
   }
   reset() {
@@ -731,13 +758,27 @@ var Resizable = class extends Cell {
     this.table.container.style.width = "";
     this.table.container.style.minWidth = "";
     this.table.container.querySelector("colgroup")?.remove();
-    const cells = this.table.container.querySelectorAll("th, td");
+    const cells = this.table.container.querySelectorAll("thead th");
     for (let i = 0; i < cells.length; i++) {
       const cell = cells[i];
       cell.style.removeProperty("box-sizing");
       cell.style.removeProperty("width");
       cell.style.removeProperty("min-width");
       cell.style.removeProperty("max-width");
+    }
+  }
+  // preserveColumnWidths pins overflowing columns via <colgroup> and thead
+  // cells with !important; drag writes must use the same priority and keep
+  // the <col> in sync, otherwise the column does not move.
+  setColumnWidth(cell, width) {
+    cell.style.setProperty("width", `${width}px`, "important");
+    cell.style.setProperty("min-width", `${width}px`, "important");
+    cell.style.setProperty("max-width", `${width}px`, "important");
+    const col = this.table.container.querySelector("colgroup")?.children[cell.cellIndex];
+    if (col) {
+      col.style.setProperty("width", `${width}px`, "important");
+      col.style.setProperty("min-width", `${width}px`, "important");
+      col.style.setProperty("max-width", `${width}px`, "important");
     }
   }
   setPointerStyle(event, cell) {
@@ -763,24 +804,51 @@ var Resizable = class extends Cell {
       const w = Number.isFinite(fixed) && fixed > 0 ? fixed : column.getBoundingClientRect().width;
       total += w;
       column.style.boxSizing = "border-box";
-      column.style.width = `${w}px`;
-      column.style.minWidth = "0";
+      this.setColumnWidth(column, w);
       if (Number.isFinite(fixed) && fixed > 0) {
-        column.style.maxWidth = `${w}px`;
+        column.style.setProperty("max-width", `${w}px`, "important");
       }
     }
     this.table.container.style.tableLayout = "fixed";
     this.table.container.style.width = `${total}px`;
-    this.resizingCells = status === "left" ? {
-      left: columns[index - 1],
-      right: cell
-    } : {
-      left: cell,
-      right: columns[index + 1]
+    const left = status === "left" ? columns[index - 1] : cell;
+    const right = status === "left" ? cell : columns[index + 1];
+    this.table.resizing = true;
+    this.resizingCells = {
+      left,
+      right,
+      startX: event.clientX,
+      leftWidth: left?.offsetWidth ?? 0,
+      rightWidth: right?.offsetWidth ?? 0,
+      pendingX: null,
+      frame: 0
     };
   }
   resizeEndCell() {
+    this.table.resizing = false;
+    this.guide?.remove();
+    this.guide = null;
+    const resizing = this.resizingCells;
+    if (resizing?.frame) cancelAnimationFrame(resizing.frame);
+    if (resizing?.left && resizing.right && resizing.pendingX !== null) {
+      const delta = resizing.pendingX - resizing.startX;
+      const leftWidth = resizing.leftWidth + delta;
+      const rightWidth = resizing.rightWidth - delta;
+      if (leftWidth > 30 && rightWidth > 30) {
+        this.table.userResized = true;
+        this.setColumnWidth(resizing.left, leftWidth);
+        this.setColumnWidth(resizing.right, rightWidth);
+      }
+    }
     this.resizingCells = null;
+  }
+  showGuide(clientX) {
+    if (!this.guide) {
+      this.guide = document.createElement("div");
+      this.guide.style.cssText = "position:fixed;top:0;bottom:0;width:2px;background:#0d6efd;z-index:9999;pointer-events:none";
+      document.body.appendChild(this.guide);
+    }
+    this.guide.style.left = `${clientX}px`;
   }
   isFixedWidthCell(el) {
     if (!el) return false;
@@ -789,14 +857,26 @@ var Resizable = class extends Cell {
   }
   hoverCellBorder(event) {
     if (this.resizingCells) {
-      const { left, right } = this.resizingCells;
+      const resizing = this.resizingCells;
+      const { left, right } = resizing;
       if (!left || !right) return;
       if (this.isFixedWidthCell(left) || this.isFixedWidthCell(right)) return;
-      const leftWidth = left.offsetWidth + event.movementX;
-      const rightWidth = right.offsetWidth - event.movementX;
-      if (leftWidth <= 30 || rightWidth <= 30) return;
-      left.style.width = `${leftWidth}px`;
-      right.style.width = `${rightWidth}px`;
+      resizing.pendingX = event.clientX;
+      if (!resizing.frame) {
+        resizing.frame = requestAnimationFrame(() => {
+          resizing.frame = 0;
+          if (resizing.pendingX === null) return;
+          const delta = resizing.pendingX - resizing.startX;
+          const leftWidth = resizing.leftWidth + delta;
+          const rightWidth = resizing.rightWidth - delta;
+          if (leftWidth <= 30 || rightWidth <= 30) return;
+          this.showGuide(resizing.pendingX);
+        });
+      }
+      return;
+    }
+    if (!event.target.closest("thead")) {
+      this.table.container.style.cursor = "inherit";
       return;
     }
     const cell = this.findCell(event, [
