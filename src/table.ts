@@ -190,6 +190,8 @@ export class Table {
   private layoutObserver: ResizeObserver | null = null;
   /** True while a Resizable drag is in progress. */
   resizing = false;
+  /** True after the user resized a column; widths stay locked. */
+  userResized = false;
   private adoptedTbody: HTMLTableSectionElement | null = null;
   private pendingPreserve = false;
 
@@ -256,8 +258,10 @@ export class Table {
     // table to that sum so .table-responsive can show a horizontal scrollbar.
     // Otherwise keep width:100% so flexible columns absorb leftover space
     // (Bootstrap .w-100 is !important and would override a px width anyway).
+    // After a user resize the chosen widths must stay locked even when the
+    // table fits the parent, otherwise width:100% redistributes them.
     const needsOverflow = laidOut && parentWidth > 0 &&
-      totalWidth > parentWidth;
+      (totalWidth > parentWidth || this.userResized);
 
     this.container.style.tableLayout = "fixed";
     this.container.style.width = needsOverflow ? `${totalWidth}px` : "100%";
@@ -330,6 +334,7 @@ export class Table {
    *   the table in auto layout until the next resize drag or preserve.
    */
   resetColumnWidths(relock = true): void {
+    this.userResized = false;
     const resizable = this.getResizablePlugin();
     resizable?.reset();
     if (!relock) return;
@@ -1168,6 +1173,7 @@ export class Resizable extends Cell implements Plugin {
       const leftWidth = resizing.leftWidth + delta;
       const rightWidth = resizing.rightWidth - delta;
       if (leftWidth > 30 && rightWidth > 30) {
+        this.table.userResized = true;
         this.setColumnWidth(resizing.left, leftWidth);
         this.setColumnWidth(resizing.right, rightWidth);
       }
